@@ -17,6 +17,30 @@
   go install github.com/roshankumar0036singh/gographctx/cmd/gographctx@latest
   ```
 
+### Nix flakes
+
+With Nix installed and the `nix-command` and `flakes` features enabled, build
+or run the CLI from a checkout containing `flake.nix`:
+
+```bash
+nix build .#gographctx
+./result/bin/gographctx version
+nix run . -- --help
+```
+
+To install it without a checkout, use a release tag that includes the flake:
+`nix profile add github:roshankumar0036singh/gographctx/<tag>` (replace
+`<tag>` with the actual release tag). Pinning a tag or commit together with
+the committed `flake.lock` pins the source and Nixpkgs revision. The fixed
+`vendorHash` checks the downloaded Go dependency tree; the Nix package builds
+from source rather than downloading a prebuilt release archive. For prebuilt
+archives, use the release's `checksums.txt` instead.
+
+The package uses the same pure-Go CLI path and version metadata as the release.
+When Go dependencies change, recalculate the vendor hash with a Nix build and
+commit the updated hash; when updating Nixpkgs, commit the new lock file.
+Do not edit a lock hash by hand.
+
 ---
 
 ## CLI Commands
