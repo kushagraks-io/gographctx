@@ -453,6 +453,9 @@ func (r *PythonResolver) resolveOneCall(
 
 		// Same-file lexically in-scope function.
 		if target, ok := FindSameFileFuncUID(rc, file, call.CallerQName, call.CalleeName, ""); ok {
+			if condTag := pythonFuncCondTag(file, target.QName); condTag != "" && bindings != nil && len(bindings.Symbols[call.CalleeName]) > 0 {
+				return resolveConditionalLocalPythonCall(rc, file, callerUID, call, target, condTag, modScope, bindings)
+			}
 			return makePythonResolvedCall(callerUID, call, target, resolver.TierLocal, "local function: "+target.QName, modScope), nil
 		}
 
@@ -472,6 +475,21 @@ func (r *PythonResolver) resolveOneCall(
 		// Local callable alias (`fn = helper; fn()`) or instance `__call__` invocation (`obj()`).
 		if target, ok := ResolveCallableAlias(rc, call.CallerQName, call.CalleeName, types); ok {
 			return makePythonResolvedCall(callerUID, call, target, resolver.TierLocal, "local callable alias: "+target.QName, modScope), nil
+		}
+		if cands, isAmb := ResolveAmbiguousCallableCandidates(rc, call.CallerQName, call.CalleeName, types); isAmb {
+			return nil, &resolver.UnresolvedCall{
+				CallerUID:   callerUID,
+				CallerQName: call.CallerQName,
+				File:        file.Path,
+				Line:        call.Line,
+				Column:      uint16(call.Col),
+				CalleeExpr:  call.CalleeName,
+				LookupKey:   resolver.BuildLookupKey("", modScope, call.CalleeName),
+				Candidates:  cands,
+				Status:      graph.CallStatusAmbiguous,
+				Tier:        resolver.TierTypeNarrowed,
+				Reason:      "multiple conditional callable bindings",
+			}
 		}
 		if recvType, ok := LookupScopedReceiverType(rc, call.CallerQName, enclosingClass.QName, call.CalleeName, types, localClassesByQName); ok && recvType.Name != "" {
 			typeName := resolver.StripTypeDecorations(recvType.Name)
@@ -1486,11 +1504,18 @@ func resolvePythonConstructorTarget(
 	bindings *pyBindings,
 	fallbackMod string,
 ) (graph.Node, bool) {
-	if initFn, _, ok := resolvePythonMethodOnHierarchy(rc, pkgScope, className, "__init__", localClassesByName, bindings, fallbackMod); ok {
-		return initFn, true
-	}
-	if rc != nil && rc.View != nil && pkgScope != "" {
-		for _, n := range rc.View.GetByQName(pkgScope + "::" + className) {
+	_ = localClassesByName
+	_ = bindings
+	_ = fallbackMod
+	if rc != nil && rc.View != nil && pkgScope != "" && className != "" {
+		clsQName := pkgScope + "::" + className
+		if initFn, found, _ := filterPythonUniqueFunctionMatches(rc.View.GetByQName(clsQName+"::__init__"), nil); found {
+			return initFn, true
+		}
+		if newFn, found, _ := filterPythonUniqueFunctionMatches(rc.View.GetByQName(clsQName+"::__new__"), nil); found {
+			return newFn, true
+		}
+		for _, n := range rc.View.GetByQName(clsQName) {
 			if n.Kind == graph.KindClass {
 				return n, true
 			}
@@ -2149,4 +2174,85 @@ func (r *PythonResolver) ResolveReferences(
 		}
 	}
 	return ResolveFileReferences(file, rc, imports, types), nil
+}
+
+func pythonFuncCondTag(file *parser.ParsedFile, qname string) string {
+	if file == nil || qname == "" {
+		return ""
+	}
+	for _, fn := range file.Functions {
+		if fn.QName == qname {
+			return fn.CondTag
+		}
+	}
+	return ""
+}
+
+// resolveConditionalLocalPythonCall arbitrates when a conditionally defined top-level
+// function (`if` or `except` block) shares its name with an explicit import in the same file.
+func resolveConditionalLocalPythonCall(
+	rc *resolver.ResolutionContext,
+	file *parser.ParsedFile,
+	callerUID graph.UID,
+	call parser.ParsedCall,
+	target graph.Node,
+	condTag, modScope string,
+	bindings *pyBindings,
+) (*resolver.ResolvedCall, *resolver.UnresolvedCall) {
+	impTargets, extOnly, modHitPkg := resolvePythonSymbolCallTargets(rc, bindings, call.CalleeName)
+	cands := make([]graph.UID, 0, len(impTargets)+1)
+	if condTag != "except" {
+		cands = append(cands, target.UID)
+	}
+	for _, t := range impTargets {
+		cands = append(cands, t.UID)
+	}
+	if condTag == "except" {
+		if len(impTargets) == 1 {
+			return makePythonResolvedCall(callerUID, call, impTargets[0], resolver.TierQualifiedImport, "imported symbol: "+impTargets[0].QName, modHitPkg), nil
+		}
+		if len(impTargets) > 1 {
+			return nil, &resolver.UnresolvedCall{
+				CallerUID:   callerUID,
+				CallerQName: call.CallerQName,
+				File:        file.Path,
+				Line:        call.Line,
+				Column:      uint16(call.Col),
+				CalleeExpr:  call.CalleeName,
+				LookupKey:   resolver.BuildLookupKey("", modScope, call.CalleeName),
+				Candidates:  cands,
+				Status:      graph.CallStatusAmbiguous,
+				Tier:        resolver.TierTypeNarrowed,
+				Reason:      "multiple candidate targets from conditional imports",
+			}
+		}
+		if extOnly {
+			return nil, &resolver.UnresolvedCall{
+				CallerUID:   callerUID,
+				CallerQName: call.CallerQName,
+				File:        file.Path,
+				Line:        call.Line,
+				Column:      uint16(call.Col),
+				CalleeExpr:  call.CalleeName,
+				LookupKey:   resolver.BuildLookupKey("", modHitPkg, call.CalleeName),
+				Status:      graph.CallStatusExternal,
+				Tier:        resolver.TierUnresolved,
+				Reason:      "external Python symbol import (except fallback skipped)",
+			}
+		}
+		return makePythonResolvedCall(callerUID, call, target, resolver.TierLocal, "local fallback function: "+target.QName, modScope), nil
+	}
+	return nil, &resolver.UnresolvedCall{
+		CallerUID:   callerUID,
+		CallerQName: call.CallerQName,
+		File:        file.Path,
+		Line:        call.Line,
+		Column:      uint16(call.Col),
+		CalleeExpr:  call.CalleeName,
+		LookupKey:   resolver.BuildLookupKey("", modScope, call.CalleeName),
+		Candidates:  cands,
+		Status:      graph.CallStatusAmbiguous,
+		Tier:        resolver.TierTypeNarrowed,
+		Reason:      "conditional local function competes with imported symbol",
+	}
 }

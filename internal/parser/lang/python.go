@@ -131,6 +131,7 @@ type pythonExtractor struct {
 	scope        string
 	moduleCaller string
 	isInitModule bool
+	condTag      string
 	src          []byte
 	lang         *gotreesitter.Language
 	out          *parser.ParsedFile
@@ -201,6 +202,16 @@ func (e *pythonExtractor) walkControlFlow(node *gotreesitter.Node, scopeQName st
 	if node == nil {
 		return
 	}
+	prevCond := e.condTag
+	switch node.Type(e.lang) {
+	case "except_clause":
+		e.condTag = "except"
+	default:
+		if e.condTag == "" {
+			e.condTag = "cond"
+		}
+	}
+	defer func() { e.condTag = prevCond }()
 	for i := 0; i < node.NamedChildCount(); i++ {
 		child := unwrapPythonStatement(node.NamedChild(i), e.lang)
 		if child == nil {
@@ -526,6 +537,10 @@ func (e *pythonExtractor) extractFunction(fnNode *gotreesitter.Node, decorators 
 		}
 	}
 
+	fnCondTag := ""
+	if !insideFunc && enclosingClass == nil {
+		fnCondTag = e.condTag
+	}
 	fn := parser.ParsedFunction{
 		Name:          name,
 		QName:         qname,
@@ -538,6 +553,7 @@ func (e *pythonExtractor) extractFunction(fnNode *gotreesitter.Node, decorators 
 		ReturnType:    retType,
 		Signature:     formatPythonSignature(isAsync, name, params, retType),
 		TypeParams:    typeParams,
+		CondTag:       fnCondTag,
 		Exported:      isPythonExported(name),
 		IsMethod:      inClassMethod,
 		IsAsync:       isAsync,
