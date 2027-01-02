@@ -193,3 +193,20 @@ Run the local synthetic + comparator suite directly with:
 ```bash
 go run ./cmd/ggctx-bench --out-json bench/results/local.json --out-md bench/results/local.md
 ```
+
+---
+
+### Exploratory CLI Query Latency & Peak RSS Sampling (Flask, Gin, Axios)
+
+To complement the full `v0.4.0` accuracy suite above, the companion runner [`bench/real_repos.py`](../bench/real_repos.py) ([raw results](../bench/results/real-repos.json)) samples cold CLI indexing time, `psutil` peak process RSS (`MiB`), and per-invocation CLI query latency (`gographctx query get_callees` vs `cgc query`) against an earlier pre-`v0.4.0` commit (`33106dc` on Windows `amd64`, compared with `codegraphcontext 0.6.15` + KuzuDB):
+
+| Repository (Commit) | Tool | Index Time | Peak RSS (MiB) | CLI Query Median (ms) | Stored `CALLS` Edges |
+|---|---|---:|---:|---:|---:|
+| `pallets/flask` (`2c1b30d`) | `GoGraphCtx` (`33106dc`) | **1.86 s** | **116.7** | **84.14 ms** | 1,220 |
+| `pallets/flask` (`2c1b30d`) | `CodeGraphContext 0.6.15` | 140.02 s | 1,163.7 | 4,308.35 ms | 1,407 |
+| `gin-gonic/gin` (`75ccf94`) | `GoGraphCtx` (`33106dc`) | **2.80 s** | **360.6** | **97.40 ms** | 1,833 |
+| `gin-gonic/gin` (`75ccf94`) | `CodeGraphContext 0.6.15` | 47.17 s | 861.2 | 4,087.40 ms | 1,395 |
+| `axios/axios` (`b2cb45d`) | `GoGraphCtx` (`33106dc`) | **2.97 s** | **144.9** | **129.81 ms** | 355 |
+| `axios/axios` (`b2cb45d`) | `CodeGraphContext 0.6.15` | 65.67 s | 894.5 | 4,000.98 ms | 238 |
+
+*Note:* Query times above measure cold CLI subprocess invocations (including process startup, store open, and formatting) across 4 sampled callers per repository rather than warm MCP stdio latency. Refer to the 8-language `v0.4.0` oracle tables above for whole-repository accuracy.
