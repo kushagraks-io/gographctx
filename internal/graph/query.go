@@ -283,6 +283,23 @@ func (g *Graph) SearchWithStats(q SearchQuery) SearchResult {
 	return g.searchLocked(q)
 }
 
+// CallSiteQuery filters recorded call sites. File is an exact indexed path,
+// Caller is an exact symbol UID, and Statuses selects one or more statuses.
+// Empty fields do not restrict the query; non-empty filters are combined with AND.
+type CallSiteQuery struct {
+	File     string
+	Caller   UID
+	Statuses []CallStatus
+}
+
+// FilterCallSites returns detached copies of matching call sites in the same
+// deterministic source order as GetCallSites.
+func (g *Graph) FilterCallSites(q CallSiteQuery) []CallSite {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.filterCallSitesLocked(q)
+}
+
 // Stats returns aggregate node, edge, language, call-site, and resolution coverage metrics.
 func (g *Graph) Stats() RepoStats {
 	g.mu.RLock()
@@ -326,6 +343,11 @@ func (v *ReadView) SearchWithStats(q SearchQuery) SearchResult { return v.g.sear
 func (v *ReadView) Stats() RepoStats                           { return v.g.statsLocked() }
 
 func (v *ReadView) ResolutionAudit() ResolutionAudit { return v.g.resolutionAuditLocked() }
+
+// FilterCallSites performs the filtered query under the existing ReadView lock.
+func (v *ReadView) FilterCallSites(q CallSiteQuery) []CallSite {
+	return v.g.filterCallSitesLocked(q)
+}
 
 // ---------- Internal Query Implementations (Lock Held) ----------
 
@@ -1099,6 +1121,28 @@ func (g *Graph) searchLocked(q SearchQuery) SearchResult {
 	}
 	res.Returned = len(res.Nodes)
 	return res
+}
+
+func (g *Graph) filterCallSitesLocked(q CallSiteQuery) []CallSite {
+	var sites []CallSite
+	if q.File != "" {
+		sites = g.getCallSitesByFileLocked(q.File)
+	} else if !q.Caller.IsZero() {
+		// Use the caller index for symbol-only queries instead of scanning
+		// every call site in the repository.
+		for _, idx := range g.callSitesByCaller[q.Caller] {
+			if idx < len(g.callSites) && !g.callSites[idx].Caller.IsZero() {
+				sites = append(sites, g.callSites[idx].Clone())
+			}
+		}
+		sortCallSites(sites)
+	} else {
+		sites = g.getCallSitesLocked()
+	}
+	return slices.DeleteFunc(sites, func(site CallSite) bool {
+		return (!q.Caller.IsZero() && site.Caller != q.Caller) ||
+			(len(q.Statuses) != 0 && !slices.Contains(q.Statuses, site.Status))
+	})
 }
 
 func (g *Graph) statsLocked() RepoStats {
